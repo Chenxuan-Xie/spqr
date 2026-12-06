@@ -935,6 +935,16 @@ func (qc *ClusteredCoordinator) Split(ctx context.Context, req *kr.SplitKeyRange
 		return fmt.Errorf("failed to split key range in coordinator: %s", err)
 	}
 
+	if config.CoordinatorConfig().UseSPQRGuard {
+		sourceKeyRange, err := qc.GetKeyRange(ctx, req.SourceID)
+		if err != nil {
+			return err
+		}
+		if err := coord.CreateKeyRangeMetaOnShard(ctx, sourceKeyRange.ShardID, req.KeyRangeID); err != nil {
+			return fmt.Errorf("failed to create key range metadata on shard: %w", err)
+		}
+	}
+
 	if err := qc.traverseRouters(ctx, func(cc *grpc.ClientConn) error {
 		cl := proto.NewKeyRangeServiceClient(cc)
 		resp, err := cl.SplitKeyRange(ctx, &proto.SplitKeyRangeRequest{
@@ -1074,14 +1084,13 @@ func (qc *ClusteredCoordinator) Move(ctx context.Context, req *kr.MoveKeyRange, 
 			return err
 		}
 		if config.CoordinatorConfig().UseSPQRGuard {
-			// TODO: recreate key range meta on shard within tx
-			if err := coord.CreateKeyRangeMetaOnShard(ctx, req.KeyRangeID, req.ShardID); err != nil {
-				return spqrerror.Newf(spqrerror.SPQR_RECOVERABLE_TRANSFER_ERROR, "failed to update key range metadata on shard: %s", err)
-			}
 			if err := coord.UpdateKeyRangeMeta(ctx,
 				[]*proto.MetaTransactionGossipCommand{
 					{DropKeyRange: &proto.DropKeyRangeGossip{Id: []string{req.KeyRangeID}}},
 				}); err != nil {
+				return spqrerror.Newf(spqrerror.SPQR_RECOVERABLE_TRANSFER_ERROR, "failed to update key range metadata on shard: %s", err)
+			}
+			if err := coord.CreateKeyRangeMetaOnShard(ctx, req.ShardID, req.KeyRangeID); err != nil {
 				return spqrerror.Newf(spqrerror.SPQR_RECOVERABLE_TRANSFER_ERROR, "failed to update key range metadata on shard: %s", err)
 			}
 		}

@@ -201,8 +201,6 @@ func createKeyRangesForDistribution(ctx context.Context, sess *ConsoleSession, s
 		return nil, err
 	}
 
-	// TODO: create all krs within tx
-
 	createdKrs := make([]*kr.KeyRange, 0, len(selectedShards))
 	for i, bound := range bounds {
 		tmp := kr.KeyRange{
