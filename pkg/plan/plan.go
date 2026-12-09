@@ -57,8 +57,10 @@ type ScatterPlan struct {
 
 	RunF func(server.Server) error `json:"-"`
 
-	OverwriteQuery map[string]string
-	OverwriteCC    *pgproto3.CommandComplete
+	OverwriteQuery         map[string]string
+	CommonOverwriteQuery   string
+	OverwriteQueryIsCommon bool
+	OverwriteCC            *pgproto3.CommandComplete
 	/* Empty means execute everywhere */
 	ExecTargets []kr.ShardKey
 }
@@ -86,7 +88,40 @@ func (sp *ScatterPlan) GetGangMemberMsg(sh kr.ShardKey) string {
 	if msg, ok := sp.OverwriteQuery[sh.Name]; ok {
 		return msg
 	}
+	if sp.OverwriteQueryIsCommon {
+		return sp.CommonOverwriteQuery
+	}
 	return ""
+}
+
+func (sp *ScatterPlan) SetCommonOverwriteQuery(query string, targets []kr.ShardKey) {
+	if len(targets) == 0 {
+		sp.OverwriteQuery = map[string]string{}
+		sp.CommonOverwriteQuery = ""
+		sp.OverwriteQueryIsCommon = false
+		return
+	}
+
+	sp.OverwriteQuery = nil
+	sp.CommonOverwriteQuery = query
+	sp.OverwriteQueryIsCommon = true
+}
+
+func (sp *ScatterPlan) SetOverwriteQueries(queries map[string]string) {
+	sp.OverwriteQuery = queries
+	sp.CommonOverwriteQuery = ""
+	sp.OverwriteQueryIsCommon = false
+}
+
+func (sp *ScatterPlan) HasOverwriteQuery() bool {
+	if len(sp.OverwriteQuery) > 0 {
+		return true
+	}
+	if !sp.OverwriteQueryIsCommon {
+		return false
+	}
+	targets := sp.ExecutionTargets()
+	return targets == nil || len(targets) > 0
 }
 
 func (sp *ScatterPlan) Subplan() Plan {
@@ -116,6 +151,33 @@ type ModifyTable struct {
 	BasePlan
 	stmt        lyx.Node
 	ExecTargets []kr.ShardKey
+}
+
+func (sp *ScatterPlan) combineOverwriteQueries(p1, p2 *ScatterPlan) {
+	sp.OverwriteQuery = make(map[string]string)
+	sp.CommonOverwriteQuery = ""
+	sp.OverwriteQueryIsCommon = false
+
+	if p1.OverwriteQueryIsCommon && p1.ExecutionTargets() == nil {
+		sp.CommonOverwriteQuery = p1.CommonOverwriteQuery
+		sp.OverwriteQueryIsCommon = true
+	} else if p1.OverwriteQueryIsCommon {
+		for _, target := range p1.ExecutionTargets() {
+			sp.OverwriteQuery[target.Name] = p1.CommonOverwriteQuery
+		}
+	}
+	maps.Copy(sp.OverwriteQuery, p1.OverwriteQuery)
+
+	if p2.OverwriteQueryIsCommon && p2.ExecutionTargets() == nil {
+		sp.CommonOverwriteQuery = p2.CommonOverwriteQuery
+		sp.OverwriteQueryIsCommon = true
+		clear(sp.OverwriteQuery)
+	} else if p2.OverwriteQueryIsCommon {
+		for _, target := range p2.ExecutionTargets() {
+			sp.OverwriteQuery[target.Name] = p2.CommonOverwriteQuery
+		}
+	}
+	maps.Copy(sp.OverwriteQuery, p2.OverwriteQuery)
 }
 
 func (mt *ModifyTable) ExecutionTargets() []kr.ShardKey {
@@ -439,21 +501,30 @@ func Combine(p1, p2 Plan) Plan {
 	case *VirtualPlan:
 		return p2
 	case *ScatterPlan:
-		merged := make(map[string]string)
-		maps.Copy(merged, shq1.OverwriteQuery)
+		merged := &ScatterPlan{
+			BasePlan:       basePlan,
+			OverwriteQuery: make(map[string]string),
+			ExecTargets:    mergeExecTargets(p1.ExecutionTargets(), p2.ExecutionTargets()),
+		}
 		// XXX: is this bad?
 		switch shq2 := p2.(type) {
 		case *ScatterPlan:
-			maps.Copy(merged, shq2.OverwriteQuery)
+			merged.combineOverwriteQueries(shq1, shq2)
 		case *RandomDispatchPlan:
 			return p1
+		default:
+			if shq1.OverwriteQueryIsCommon && shq1.ExecutionTargets() != nil {
+				for _, target := range shq1.ExecutionTargets() {
+					merged.OverwriteQuery[target.Name] = shq1.CommonOverwriteQuery
+				}
+			} else {
+				merged.CommonOverwriteQuery = shq1.CommonOverwriteQuery
+				merged.OverwriteQueryIsCommon = shq1.OverwriteQueryIsCommon
+			}
+			maps.Copy(merged.OverwriteQuery, shq1.OverwriteQuery)
 		}
 
-		return &ScatterPlan{
-			BasePlan:       basePlan,
-			OverwriteQuery: merged,
-			ExecTargets:    mergeExecTargets(p1.ExecutionTargets(), p2.ExecutionTargets()),
-		}
+		return merged
 	case *RandomDispatchPlan:
 		return p2
 	case *ShardDispatchPlan:
